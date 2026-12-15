@@ -1,0 +1,18 @@
+# Virtual environment & Python cache
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local runtime artifacts & personal settings
+logs/
+config.json
+assets/voice_button.png
+assets/stop_voice_button.png
+
+# Offline Vosk speech model (downloaded by setup.bat)
+models/
+
+# OS junk
+.DS_Store
+Thumbs.db
