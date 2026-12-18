@@ -1,6 +1,7 @@
 import difflib
 import json
 import logging
+import os
 import queue
 import re
 import threading
@@ -13,7 +14,7 @@ import vosk
 
 from audio_guard import is_antigravity_voice_active
 from sound_fx import SoundPlayer, play_sound_cue
-from window_trigger import get_antigravity_state
+from window_trigger import get_antigravity_state, is_antigravity_foreground
 
 vosk.SetLogLevel(-1)
 
@@ -162,6 +163,15 @@ def _matches_close_phrase(text: str, phrases: list[str]) -> str | None:
     return _matches_phrase_group(text, phrases, _CLOSE_PREFIXES, _CLOSE_FUZZY_TARGETS)
 
 
+DEFAULT_ENABLED_COMMANDS: dict[str, bool] = {
+    "wake": True,
+    "open": True,
+    "stop_voice": True,
+    "sleep_voice": True,
+    "close_app": True,
+}
+
+
 def detect_command(
     text: str,
     wake_phrases: list[str],
@@ -169,27 +179,33 @@ def detect_command(
     stop_phrases: list[str],
     close_phrases: list[str],
     sleep_phrases: list[str] | None = None,
+    enabled_commands: dict[str, bool] | None = None,
 ) -> tuple[str, str] | None:
     """Return (action, matched_phrase) or None.
 
     Actions: 'close_app', 'sleep_voice', 'stop_voice', 'open', 'wake'.
     """
-    matched = _matches_close_phrase(text, close_phrases)
-    if matched:
-        return ("close_app", matched)
-    if sleep_phrases:
+    enabled = enabled_commands or DEFAULT_ENABLED_COMMANDS
+    if enabled.get("close_app", True):
+        matched = _matches_close_phrase(text, close_phrases)
+        if matched:
+            return ("close_app", matched)
+    if sleep_phrases and enabled.get("sleep_voice", True):
         matched = _matches_sleep_phrase(text, sleep_phrases)
         if matched:
             return ("sleep_voice", matched)
-    matched = _matches_stop_phrase(text, stop_phrases)
-    if matched:
-        return ("stop_voice", matched)
-    matched = _matches_open_phrase(text, open_phrases)
-    if matched:
-        return ("open", matched)
-    matched = _matches_wake_phrase(text, wake_phrases)
-    if matched:
-        return ("wake", matched)
+    if enabled.get("stop_voice", True):
+        matched = _matches_stop_phrase(text, stop_phrases)
+        if matched:
+            return ("stop_voice", matched)
+    if enabled.get("open", True):
+        matched = _matches_open_phrase(text, open_phrases)
+        if matched:
+            return ("open", matched)
+    if enabled.get("wake", True):
+        matched = _matches_wake_phrase(text, wake_phrases)
+        if matched:
+            return ("wake", matched)
     return None
 
 
@@ -199,11 +215,16 @@ def is_action_allowed(
     skip_if_voice_active: bool = True,
     app_running: bool = True,
     has_open_window: bool = True,
+    is_foreground: bool = False,
 ) -> tuple[bool, str]:
     """Enforce Voice Mode and app-state guards for all 5 voice commands."""
-    if action in ("wake", "open"):
+    if action == "wake":
         if skip_if_voice_active and voice_active:
             return False, "Antigravity Voice Mode is already active"
+        return True, ""
+    if action == "open":
+        if skip_if_voice_active and voice_active and is_foreground:
+            return False, "Antigravity is already open and focused with Voice Mode active"
         return True, ""
     if action == "stop_voice":
         if not voice_active:
@@ -238,17 +259,20 @@ class WakeWordListener:
         base_dir: Path,
         on_wake: Callable[[str, str], None],
         on_status: Callable[[str], None] | None = None,
+        on_config_reload: Callable[[dict], None] | None = None,
     ) -> None:
         self.config_path = config_path
         self.base_dir = base_dir
         self.on_wake = on_wake
         self.on_status = on_status
+        self.on_config_reload = on_config_reload
 
         self._stop_event = threading.Event()
         self._paused_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_trigger_ts = 0.0
         self._model: vosk.Model | None = None
+        self._loaded_model_path: Path | None = None
         self._sound_player = SoundPlayer(base_dir)
 
     @property
@@ -290,16 +314,47 @@ class WakeWordListener:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3.0)
 
+    def _get_config_signature(self) -> tuple[int, int] | None:
+        try:
+            st = os.stat(self.config_path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _extract_runtime_settings(self, config: dict) -> dict:
+        raw_enabled = config.get("enabled_commands") or {}
+        enabled_commands = {
+            k: bool(raw_enabled.get(k, default_val))
+            for k, default_val in DEFAULT_ENABLED_COMMANDS.items()
+        }
+        return {
+            "model_path": str(config.get("model_path", "models/vosk-model-small-en-us-0.15")),
+            "sample_rate": int(config.get("sample_rate", 16000)),
+            "device_index": config.get("device_index", None),
+            "wake_phrases": list(config.get("wake_phrases", ["hey gemini"])),
+            "open_phrases": list(config.get("open_phrases", DEFAULT_OPEN_PHRASES)),
+            "stop_phrases": list(config.get("stop_phrases", DEFAULT_STOP_PHRASES)),
+            "sleep_phrases": list(config.get("sleep_phrases", DEFAULT_SLEEP_PHRASES)),
+            "close_phrases": list(config.get("close_phrases", DEFAULT_CLOSE_PHRASES)),
+            "enabled_commands": enabled_commands,
+            "cooldown": float(config.get("cooldown_seconds", 6.0)),
+            "sounds_enabled": bool(config.get("sounds_enabled", config.get("play_sound", True))),
+            "sound_volume": float(config.get("sound_volume", 0.3)),
+            "skip_if_voice_active": bool(config.get("skip_if_voice_active", True)),
+            "log_near_misses": bool(config.get("log_near_misses", True)),
+        }
+
     def _ensure_model(self, config: dict) -> vosk.Model:
-        if self._model is not None:
+        model_path = (self.base_dir / config.get("model_path", "models/vosk-model-small-en-us-0.15")).resolve()
+        if self._model is not None and self._loaded_model_path == model_path:
             return self._model
-        model_path = self.base_dir / config.get("model_path", "models/vosk-model-small-en-us-0.15")
         if not model_path.exists():
             raise FileNotFoundError(
                 f"Vosk model not found: {model_path}. Run setup.bat first to download it."
             )
         logger.info("Loading speech model: %s", model_path)
         self._model = vosk.Model(str(model_path))
+        self._loaded_model_path = model_path
         logger.info("Speech model ready.")
         return self._model
 
@@ -307,21 +362,12 @@ class WakeWordListener:
         while not self._stop_event.is_set():
             try:
                 config = self.load_config()
+                config_sig = self._get_config_signature()
+                last_failed_sig: tuple[int, int] | None = None
+                settings = self._extract_runtime_settings(config)
                 model = self._ensure_model(config)
-                sample_rate = int(config.get("sample_rate", 16000))
-                device_index = config.get("device_index", None)
-                wake_phrases = list(config.get("wake_phrases", ["hey gemini"]))
-                open_phrases = list(config.get("open_phrases", DEFAULT_OPEN_PHRASES))
-                stop_phrases = list(config.get("stop_phrases", DEFAULT_STOP_PHRASES))
-                sleep_phrases = list(config.get("sleep_phrases", DEFAULT_SLEEP_PHRASES))
-                close_phrases = list(config.get("close_phrases", DEFAULT_CLOSE_PHRASES))
-                cooldown = float(config.get("cooldown_seconds", 6.0))
-                sounds_enabled = bool(
-                    config.get("sounds_enabled", config.get("play_sound", True))
-                )
-                sound_volume = float(config.get("sound_volume", 0.3))
-                skip_if_voice_active = bool(config.get("skip_if_voice_active", True))
-                log_near_misses = bool(config.get("log_near_misses", True))
+                sample_rate = settings["sample_rate"]
+                device_index = settings["device_index"]
 
                 rec = vosk.KaldiRecognizer(model, sample_rate)
                 audio_q: queue.Queue[bytes] = queue.Queue(maxsize=40)
@@ -340,6 +386,8 @@ class WakeWordListener:
                 if self.on_status and not self.is_paused:
                     self.on_status("listening")
 
+                last_config_check = time.monotonic()
+
                 with sd.RawInputStream(
                     samplerate=sample_rate,
                     blocksize=4000,
@@ -349,6 +397,48 @@ class WakeWordListener:
                     callback=callback,
                 ):
                     while not self._stop_event.is_set():
+                        # Hot-reload config.json periodically without interrupting listening
+                        now_check = time.monotonic()
+                        if now_check - last_config_check >= 0.75:
+                            last_config_check = now_check
+                            cur_sig = self._get_config_signature()
+                            if cur_sig is not None and cur_sig != config_sig and cur_sig != last_failed_sig:
+                                try:
+                                    new_cfg = self.load_config()
+                                    new_settings = self._extract_runtime_settings(new_cfg)
+                                except Exception as exc:
+                                    last_failed_sig = cur_sig
+                                    logger.warning(
+                                        "Config file changed but could not be parsed (%s); keeping active settings.",
+                                        exc,
+                                    )
+                                else:
+                                    config_sig = cur_sig
+                                    last_failed_sig = None
+                                    if self.on_config_reload:
+                                        try:
+                                            self.on_config_reload(new_cfg)
+                                        except Exception as exc:
+                                            logger.warning("Config reload callback failed: %s", exc)
+
+                                    stream_changed = (
+                                        new_settings["device_index"] != settings["device_index"]
+                                        or new_settings["sample_rate"] != settings["sample_rate"]
+                                        or new_settings["model_path"] != settings["model_path"]
+                                    )
+                                    if stream_changed:
+                                        logger.info(
+                                            "Config hot-reloaded (mic/model changed); restarting audio stream..."
+                                        )
+                                        break
+
+                                    settings = new_settings
+                                    logger.info(
+                                        "Config hot-reloaded from config.json (cooldown=%.1fs, volume=%.2f).",
+                                        settings["cooldown"],
+                                        settings["sound_volume"],
+                                    )
+
                         try:
                             data = audio_q.get(timeout=0.3)
                         except queue.Empty:
@@ -367,22 +457,26 @@ class WakeWordListener:
 
                         detected = detect_command(
                             text,
-                            wake_phrases=wake_phrases,
-                            open_phrases=open_phrases,
-                            stop_phrases=stop_phrases,
-                            sleep_phrases=sleep_phrases,
-                            close_phrases=close_phrases,
+                            wake_phrases=settings["wake_phrases"],
+                            open_phrases=settings["open_phrases"],
+                            stop_phrases=settings["stop_phrases"],
+                            sleep_phrases=settings["sleep_phrases"],
+                            close_phrases=settings["close_phrases"],
+                            enabled_commands=settings["enabled_commands"],
                         )
 
-                        if log_near_misses and is_final and text and not detected:
+                        if settings["log_near_misses"] and is_final and text and not detected:
                             low = text.lower()
-                            if any(tok in low for tok in ("gem", "jim", "hey", "open", "stop", "sleep", "slip", "close", "germ")):
+                            if any(
+                                tok in low
+                                for tok in ("gem", "jim", "hey", "open", "stop", "sleep", "slip", "close", "germ")
+                            ):
                                 logger.info("Near-miss phrase heard: '%s'", text)
 
                         if detected:
                             action, matched = detected
                             now = time.monotonic()
-                            if now - self._last_trigger_ts >= cooldown:
+                            if now - self._last_trigger_ts >= settings["cooldown"]:
                                 rec.Reset()
                                 # Drain queued audio so the same utterance doesn't re-trigger
                                 while not audio_q.empty():
@@ -397,12 +491,14 @@ class WakeWordListener:
                                     if action in ("sleep_voice", "close_app")
                                     else (True, True)
                                 )
+                                is_fg = is_antigravity_foreground() if action == "open" and voice_active else False
                                 allowed, reason = is_action_allowed(
                                     action,
                                     voice_active=voice_active,
-                                    skip_if_voice_active=skip_if_voice_active,
+                                    skip_if_voice_active=settings["skip_if_voice_active"],
                                     app_running=app_running,
                                     has_open_window=has_open_window,
+                                    is_foreground=is_fg,
                                 )
                                 if not allowed:
                                     logger.info(
@@ -420,11 +516,11 @@ class WakeWordListener:
                                     matched,
                                     text,
                                 )
-                                if sounds_enabled:
+                                if settings["sounds_enabled"]:
                                     self._sound_player.play(
                                         action=action,
-                                        volume=sound_volume,
-                                        enabled=sounds_enabled,
+                                        volume=settings["sound_volume"],
+                                        enabled=settings["sounds_enabled"],
                                     )
                                 if self.on_status:
                                     self.on_status("triggered")

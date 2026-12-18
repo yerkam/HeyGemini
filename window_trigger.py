@@ -11,6 +11,12 @@ import numpy as np
 import pyautogui
 from PIL import ImageGrab
 
+from uia_finder import (
+    DEFAULT_START_BUTTON_NAMES,
+    DEFAULT_STOP_BUTTON_NAMES,
+    find_button_by_uia,
+)
+
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
@@ -23,6 +29,7 @@ except Exception:
     except Exception:
         pass
 
+SW_MINIMIZE = 6
 SW_SHOWMINNOACTIVE = 7
 SW_RESTORE = 9
 SW_SHOW = 5
@@ -116,14 +123,16 @@ def _is_normal_app_window(hwnd: int, exclude_antigravity: bool = True) -> bool:
 
 
 def find_previous_app_window() -> int | None:
-    """Return the active user app window to return to, or None if Antigravity is already active."""
+    """Return the active user app window to return to, or None if Antigravity is already visible & focused."""
     fg = user32.GetForegroundWindow()
     if fg:
         root = user32.GetAncestor(fg, GA_ROOT) or fg
-        # If Antigravity is already focused in front of the user, stay on Antigravity!
+        # If Antigravity is already visible and focused in front of the user, stay on Antigravity!
+        # (If Antigravity is minimized/iconic, ignore it and fall through to the topmost visible app.)
         if _get_window_process_name(root) == "antigravity.exe":
-            return None
-        if _is_normal_app_window(root, exclude_antigravity=True):
+            if not user32.IsIconic(root):
+                return None
+        elif _is_normal_app_window(root, exclude_antigravity=True):
             return root
 
     # Fallback (e.g. taskbar was clicked): inspect the topmost visible app window in Z-order
@@ -335,30 +344,44 @@ def _click_at(x: int, y: int, restore_mouse: bool = True) -> None:
         pyautogui.moveTo(prev_pos.x, prev_pos.y)
 
 
-def _wait_for_button_template(
+def _wait_for_button(
     hwnd: int,
     template_file: Path,
     threshold: float,
     timeout: float,
     poll_interval: float,
     search_full_window: bool = False,
-) -> tuple[int, int, float] | None:
-    """Poll until the target button finishes rendering or timeout expires."""
+    use_uia: bool = True,
+    uia_names: tuple[str, ...] | list[str] = (),
+) -> tuple[int | None, int | None, str | None, float | None]:
+    """Poll UI Automation first (zero-calibration), falling back to OpenCV template matching.
+
+    Returns (cx, cy, method_description, best_opencv_score).
+    """
     deadline = time.monotonic() + max(0.0, timeout)
-    best: tuple[int, int, float] | None = None
+    best_opencv_score: float | None = None
+    has_template = template_file.exists()
 
     while True:
-        match = _find_button_by_template(
-            hwnd, template_file, threshold, search_full_window=search_full_window
-        )
-        if match is not None:
-            cx, cy, score = match
-            if best is None or score > best[2]:
-                best = match
-            if score >= threshold:
-                return match
+        if use_uia and uia_names:
+            uia_hit = find_button_by_uia(hwnd, uia_names, win_rect=get_window_rect(hwnd))
+            if uia_hit is not None:
+                cx, cy, matched_name = uia_hit
+                return (cx, cy, f"UIA: '{matched_name}'", best_opencv_score)
+
+        if has_template:
+            match = _find_button_by_template(
+                hwnd, template_file, threshold, search_full_window=search_full_window
+            )
+            if match is not None:
+                cx, cy, score = match
+                if best_opencv_score is None or score > best_opencv_score:
+                    best_opencv_score = score
+                if score >= threshold:
+                    return (cx, cy, f"OpenCV match: {score:.2f}", best_opencv_score)
+
         if time.monotonic() >= deadline:
-            return best
+            return (None, None, None, best_opencv_score)
         time.sleep(poll_interval)
 
 
@@ -378,6 +401,12 @@ def trigger_antigravity_voice(
     return_to_prev = False if keep_open else bool(config.get("return_to_previous_window", True))
     minimize_when_returning = False if keep_open else bool(config.get("minimize_when_returning", True))
     should_restore_prev = return_to_prev and prev_hwnd and prev_hwnd != hwnd
+    should_minimize_only = (
+        (not keep_open)
+        and (not should_restore_prev)
+        and minimize_when_returning
+        and (was_minimized or launched_fresh)
+    )
 
     def _restore_user_context() -> None:
         if should_restore_prev:
@@ -389,6 +418,9 @@ def trigger_antigravity_voice(
                 # Ensure previous window still holds foreground after minimizing Antigravity
                 if user32.GetForegroundWindow() != prev_hwnd:
                     focus_window(prev_hwnd)
+        elif should_minimize_only:
+            time.sleep(0.25)
+            user32.ShowWindow(hwnd, SW_MINIMIZE)
 
     mode = config.get("trigger_mode", "auto").lower()
     restore_mouse = bool(config.get("restore_mouse_position", True))
@@ -401,7 +433,9 @@ def trigger_antigravity_voice(
             return True, f"Sent shortcut and kept Antigravity open: {'+'.join(keys)}"
         return True, f"Sent shortcut and returned to previous window: {'+'.join(keys)}"
 
-    # Auto mode: 1) Poll with OpenCV template matching until the 'Start Voice mode' button renders
+    # Auto mode: 1) Poll via Windows UI Automation first (calibration-free), falling back to OpenCV template matching
+    use_uia = bool(config.get("use_uia", True))
+    start_names = config.get("start_button_names") or DEFAULT_START_BUTTON_NAMES
     template_path = base_dir / config.get("template_path", "assets/voice_button.png")
     threshold = float(config.get("template_threshold", 0.78))
     poll_interval = float(config.get("poll_interval_seconds", 0.25))
@@ -411,35 +445,39 @@ def trigger_antigravity_voice(
         else config.get("ready_wait_seconds", 3.0)
     )
 
-    if template_path.exists():
-        match = _wait_for_button_template(
+    if use_uia or template_path.exists():
+        cx, cy, method, best_score = _wait_for_button(
             hwnd,
             template_path,
             threshold=threshold,
             timeout=wait_timeout,
             poll_interval=poll_interval,
+            search_full_window=False,
+            use_uia=use_uia,
+            uia_names=start_names,
         )
-        if match is not None:
-            cx, cy, score = match
-            if score >= threshold:
-                focus_window(hwnd)
-                time.sleep(0.05)
-                _click_at(cx, cy, restore_mouse=restore_mouse)
-                _restore_user_context()
-                if should_restore_prev:
-                    dest = f"'{prev_title}'" if prev_title else "previous window"
-                    return True, f"Voice Mode started and returned to {dest} (match: {score:.2f})."
-                if keep_open:
-                    return True, f"Voice Mode started and kept Antigravity open (open command, match: {score:.2f})."
-                return True, f"Voice Mode started; kept Antigravity focused (match: {score:.2f})."
-            # Button not found within timeout: likely Voice Mode is ALREADY active (or prompt box has text)
-            if not config.get("fallback_to_offset", False):
-                _restore_user_context()
-                return (
-                    False,
-                    f"'Start Voice mode' button not found within {wait_timeout:.1f}s (best score: {score:.2f} < {threshold:.2f}). "
-                    "Voice Mode may already be active or the prompt box contains text.",
-                )
+        if cx is not None and cy is not None:
+            focus_window(hwnd)
+            time.sleep(0.05)
+            _click_at(cx, cy, restore_mouse=restore_mouse)
+            _restore_user_context()
+            if should_restore_prev:
+                dest = f"'{prev_title}'" if prev_title else "previous window"
+                return True, f"Voice Mode started and returned to {dest} ({method})."
+            if should_minimize_only:
+                return True, f"Voice Mode started and Antigravity minimized ({method})."
+            if keep_open:
+                return True, f"Voice Mode started and kept Antigravity open (open command, {method})."
+            return True, f"Voice Mode started; kept Antigravity focused ({method})."
+        # Button not found within timeout: likely Voice Mode is ALREADY active (or prompt box has text)
+        if not config.get("fallback_to_offset", False):
+            _restore_user_context()
+            detail = f"best OpenCV score: {best_score:.2f} < {threshold:.2f}" if best_score is not None else "UIA"
+            return (
+                False,
+                f"'Start Voice mode' button not found within {wait_timeout:.1f}s ({detail}). "
+                "Voice Mode may already be active or the prompt box contains text.",
+            )
 
     # 2) Optional relative offset fallback
     calib = config.get("button_calibration", {})
@@ -461,7 +499,7 @@ def trigger_antigravity_voice(
     return (
         False,
         "Voice Mode button is not calibrated yet. "
-        "Run calibrate.bat or select 'Calibrate Voice Mode Button' from the system tray once.",
+        "Enable UI Automation or click 'Calibrate Start Button' under Settings & Commands in the Control Panel.",
     )
 
 
@@ -532,6 +570,23 @@ def _is_antigravity_running() -> bool:
     return "antigravity.exe" in (res.stdout or "").lower()
 
 
+def is_antigravity_foreground() -> bool:
+    """Return True if Antigravity is currently visible (not minimized) and holds foreground focus."""
+    fg = user32.GetForegroundWindow()
+    if not fg:
+        return False
+    root = user32.GetAncestor(fg, GA_ROOT) or fg
+    return _get_window_process_name(root) == "antigravity.exe" and not bool(user32.IsIconic(root))
+
+
+def show_antigravity_window(config: dict) -> tuple[bool, str]:
+    """Bring Antigravity to the foreground without toggling Voice Mode."""
+    hwnd, _ = ensure_antigravity_focused(config)
+    if hwnd is None:
+        return False, "Antigravity window not found."
+    return True, "Brought Antigravity to the foreground (Voice Mode already active)."
+
+
 def get_antigravity_state() -> tuple[bool, bool]:
     """Return (app_running, has_open_window) where has_open_window means visible & not minimized."""
     hwnds = find_all_antigravity_hwnds(include_hidden=True)
@@ -562,9 +617,12 @@ def stop_antigravity_voice(
         if should_restore_prev:
             focus_window(prev_hwnd, push_behind_hwnd=hwnd)
             time.sleep(0.08)
-        user32.ShowWindow(hwnd, SW_SHOWMINNOACTIVE)
-        if should_restore_prev and user32.GetForegroundWindow() != prev_hwnd:
-            focus_window(prev_hwnd)
+            user32.ShowWindow(hwnd, SW_SHOWMINNOACTIVE)
+            if user32.GetForegroundWindow() != prev_hwnd:
+                focus_window(prev_hwnd)
+        else:
+            # Use SW_MINIMIZE so Windows hands foreground focus to the next visible window underneath
+            user32.ShowWindow(hwnd, SW_MINIMIZE)
 
     # Sleep Gemini while Voice Mode is already OFF: minimize immediately without searching for Stop button
     if not keep_open and not voice_active:
@@ -577,41 +635,44 @@ def stop_antigravity_voice(
     time.sleep(0.40 if was_iconic else 0.15)
 
     restore_mouse = bool(config.get("restore_mouse_position", True))
+    use_uia = bool(config.get("use_uia", True))
+    stop_names = config.get("stop_button_names") or DEFAULT_STOP_BUTTON_NAMES
     template_path = base_dir / config.get("stop_template_path", "assets/stop_voice_button.png")
     threshold = float(config.get("template_threshold", 0.78))
     poll_interval = float(config.get("poll_interval_seconds", 0.25))
     wait_timeout = float(config.get("ready_wait_seconds", 3.0))
 
-    if template_path.exists():
-        match = _wait_for_button_template(
+    if use_uia or template_path.exists():
+        cx, cy, method, best_score = _wait_for_button(
             hwnd,
             template_path,
             threshold=threshold,
             timeout=wait_timeout,
             poll_interval=poll_interval,
             search_full_window=True,
+            use_uia=use_uia,
+            uia_names=stop_names,
         )
-        if match is not None:
-            cx, cy, score = match
-            if score >= threshold:
-                focus_window(hwnd)
-                time.sleep(0.05)
-                _click_at(cx, cy, restore_mouse=restore_mouse)
-                _hide_antigravity()
-                if keep_open:
-                    return True, f"Voice Mode stopped and kept Antigravity open (match: {score:.2f})."
-                if should_restore_prev:
-                    dest = f"'{prev_title}'" if prev_title else "previous window"
-                    return True, f"Voice Mode stopped, Antigravity hidden, returned to {dest} (match: {score:.2f})."
-                return True, f"Voice Mode stopped and Antigravity minimized (match: {score:.2f})."
+        if cx is not None and cy is not None:
+            focus_window(hwnd)
+            time.sleep(0.05)
+            _click_at(cx, cy, restore_mouse=restore_mouse)
             _hide_antigravity()
-            if not keep_open:
-                return True, f"Voice Mode already off; Antigravity minimized (best stop-button score: {score:.2f})."
-            return (
-                False,
-                f"Stop Voice button not found within {wait_timeout:.1f}s (best score: {score:.2f} < {threshold:.2f}). "
-                "Voice Mode may already be off.",
-            )
+            if keep_open:
+                return True, f"Voice Mode stopped and kept Antigravity open ({method})."
+            if should_restore_prev:
+                dest = f"'{prev_title}'" if prev_title else "previous window"
+                return True, f"Voice Mode stopped, Antigravity hidden, returned to {dest} ({method})."
+            return True, f"Voice Mode stopped and Antigravity minimized ({method})."
+        _hide_antigravity()
+        detail = f"best OpenCV score: {best_score:.2f}" if best_score is not None else "UIA"
+        if not keep_open:
+            return True, f"Voice Mode already off; Antigravity minimized ({detail})."
+        return (
+            False,
+            f"Stop Voice button not found within {wait_timeout:.1f}s ({detail}). "
+            "Voice Mode may already be off.",
+        )
 
     _hide_antigravity()
     if not keep_open:
@@ -619,7 +680,7 @@ def stop_antigravity_voice(
     return (
         False,
         "Stop Voice button is not calibrated yet. "
-        "Run calibrate.bat or select 'Calibrate Stop Voice Button' from the system tray while Voice Mode is active.",
+        "Enable UI Automation or click 'Calibrate Stop Button' under Settings & Commands while Voice Mode is active.",
     )
 
 

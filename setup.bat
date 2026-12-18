@@ -73,8 +73,7 @@ if not exist "%MODEL_DIR%\am\final.mdl" (
 echo.
 echo === Setup Complete! ===
 echo Next steps:
-echo   1. Run calibrate.bat once while Antigravity is open ^(with Voice Mode OFF^).
-echo   2. Run start.bat ^(with console logs^) or start_background.vbs ^(silent tray mode^).
-echo   3. Optional: run toggle_startup.bat to start automatically with Windows.
+echo   1. Double-click HeyGemini.vbs to open the Hey Gemini Control Panel.
+echo   2. Toggle "Run at Windows Startup" or "Desktop Shortcut" right from the Dashboard.
 echo.
 pause

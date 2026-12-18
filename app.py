@@ -3,21 +3,22 @@ import json
 import logging
 import os
 import shutil
+import signal
 import sys
 import threading
 from pathlib import Path
 
-import pystray
 import sounddevice as sd
-from PIL import Image, ImageDraw
 
 from audio_guard import is_antigravity_voice_active
 from listener import WakeWordListener, play_chime
 from overlay_badge import GeminiOverlayBadge
+from shortcuts import ensure_app_icon
 from window_trigger import (
     calibrate_stop_voice_button,
     calibrate_voice_button,
     close_antigravity_app,
+    show_antigravity_window,
     stop_antigravity_voice,
     trigger_antigravity_voice,
 )
@@ -27,6 +28,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CONFIG_EXAMPLE_PATH = BASE_DIR / "config.example.json"
 LOG_DIR = BASE_DIR / "logs"
 LOG_FILE = LOG_DIR / "heygemini.log"
+SINGLE_INSTANCE_KEY = "HeyGemini_SingleInstance_v1"
 
 
 class TailTrimFileHandler(logging.FileHandler):
@@ -114,24 +116,6 @@ def load_config() -> dict:
         return json.load(f)
 
 
-def make_icon(state: str = "listening") -> Image.Image:
-    colors = {
-        "listening": (22, 163, 74, 255),   # Green
-        "triggered": (37, 99, 235, 255),   # Blue
-        "paused": (115, 115, 115, 255),    # Gray
-        "error": (220, 38, 38, 255),       # Red
-    }
-    bg = colors.get(state, colors["listening"])
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    draw.ellipse((4, 4, 60, 60), fill=bg)
-    # Minimal 3-bar soundwave icon in white
-    draw.rounded_rectangle((18, 25, 24, 39), radius=3, fill=(255, 255, 255, 255))
-    draw.rounded_rectangle((29, 16, 35, 48), radius=3, fill=(255, 255, 255, 255))
-    draw.rounded_rectangle((40, 22, 46, 42), radius=3, fill=(255, 255, 255, 255))
-    return img
-
-
 def run_gui_calibration() -> tuple[bool, str]:
     """Run Start Voice button calibration with a simple Windows popup."""
     import ctypes
@@ -142,7 +126,7 @@ def run_gui_calibration() -> tuple[bool, str]:
     IDOK = 1
 
     msg = (
-        "One-Time Start Voice Button Calibration\n\n"
+        "Optional Start Voice Button Calibration (OpenCV Fallback)\n\n"
         "1. Make sure Voice Mode is OFF in Antigravity and the prompt input is EMPTY.\n"
         "2. After clicking OK, you have 5 seconds to hover your mouse directly over the circular "
         "'Start Voice mode' (soundwave) button and hold still.\n\n"
@@ -182,10 +166,10 @@ def run_gui_stop_calibration() -> tuple[bool, str]:
     IDOK = 1
 
     msg = (
-        "One-Time Stop Voice Button Calibration (for 'Stop Gemini')\n\n"
+        "Optional Stop Voice Button Calibration (OpenCV Fallback)\n\n"
         "1. Make sure Voice Mode is currently ACTIVE (ON) in Antigravity.\n"
         "2. After clicking OK, you have 5 seconds to hover your mouse directly over the "
-        "'Stop / End Voice mode' button and hold still.\n\n"
+        "'End Voice mode' button and hold still.\n\n"
         "Ready to begin?"
     )
     res = ctypes.windll.user32.MessageBoxW(
@@ -212,20 +196,77 @@ def run_gui_stop_calibration() -> tuple[bool, str]:
     return ok, detail
 
 
-def run_tray_app(console: bool = False) -> None:
+def _notify_running_instance(show_panel: bool) -> bool:
+    """If another Hey Gemini instance is already running, notify it and return True."""
+    from PySide6.QtNetwork import QLocalSocket
+
+    sock = QLocalSocket()
+    sock.connectToServer(SINGLE_INSTANCE_KEY)
+    if not sock.waitForConnected(250):
+        return False
+    payload = b"SHOW\n" if show_panel else b"PING\n"
+    sock.write(payload)
+    sock.flush()
+    sock.waitForBytesWritten(250)
+    sock.disconnectFromServer()
+    return True
+
+
+def run_desktop_app(console: bool = False, start_in_background: bool = False) -> None:
+    import ctypes
+
+    # Set explicit Windows AppUserModelID BEFORE QApplication so the taskbar uses Hey Gemini's icon instead of pythonw.exe
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("HeyGemini.DesktopApp.1")
+    except Exception:
+        pass
+
+    from PySide6.QtCore import QTimer
+    from PySide6.QtGui import QAction, QIcon
+    from PySide6.QtNetwork import QLocalServer
+    from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+
+    from ui_window import ControlPanelWindow, make_qt_tray_icon
+
     logger = logging.getLogger("HeyGemini")
+
+    qt_app = QApplication(sys.argv)
+    qt_app.setApplicationName("Hey Gemini")
+    qt_app.setQuitOnLastWindowClosed(False)
+
+    # Single-instance check: focus running control panel instead of launching a duplicate listener
+    if _notify_running_instance(show_panel=not start_in_background):
+        logger.info("Another Hey Gemini instance is already running; forwarded focus request.")
+        return
+
+    ico_path = ensure_app_icon(BASE_DIR)
+    if ico_path.exists():
+        qt_app.setWindowIcon(QIcon(str(ico_path)))
+
+    # Set up local IPC server for single-instance focus requests
+    QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
+    ipc_server = QLocalServer()
+    ipc_server.listen(SINGLE_INSTANCE_KEY)
+
     initial_cfg = load_config()
-    icon_ref: dict[str, pystray.Icon | None] = {"icon": None}
     badge = GeminiOverlayBadge(
         size=int(initial_cfg.get("overlay_badge_size", 30)),
         margin=int(initial_cfg.get("overlay_badge_margin", 14)),
         visible=bool(initial_cfg.get("show_overlay_badge", True)),
     )
 
+    window_ref: dict[str, ControlPanelWindow | None] = {"win": None}
+    tray_ref: dict[str, QSystemTrayIcon | None] = {"tray": None}
+    tray_actions: dict[str, QAction] = {}
+    shutting_down = {"flag": False}
+
     def on_command(action: str, matched: str) -> None:
         cfg = load_config()
         if action == "open":
-            ok, msg = trigger_antigravity_voice(cfg, BASE_DIR, keep_open=True)
+            if is_antigravity_voice_active():
+                ok, msg = show_antigravity_window(cfg)
+            else:
+                ok, msg = trigger_antigravity_voice(cfg, BASE_DIR, keep_open=True)
         elif action == "stop_voice":
             ok, msg = stop_antigravity_voice(cfg, BASE_DIR, keep_open=True, voice_active=True)
         elif action == "sleep_voice":
@@ -240,26 +281,26 @@ def run_tray_app(console: bool = False) -> None:
 
     def on_status(state: str) -> None:
         badge.set_state(state)
-        ic = icon_ref.get("icon")
-        if ic is not None:
-            ic.icon = make_icon(state)
-            labels = {
-                "listening": 'Hey Gemini — Listening ("Hey / Open / Stop / Sleep / Close Gemini")',
-                "triggered": "Hey Gemini — Running command...",
-                "paused": "Hey Gemini — Paused",
-                "error": "Hey Gemini — Waiting for microphone...",
-            }
-            ic.title = labels.get(state, "Hey Gemini")
+        win = window_ref.get("win")
+        if win is not None:
+            win.status_signal.emit(state)
 
-    listener = WakeWordListener(CONFIG_PATH, BASE_DIR, on_wake=on_command, on_status=on_status)
+    def on_config_reload(new_cfg: dict) -> None:
+        if "show_overlay_badge" in new_cfg:
+            desired = bool(new_cfg["show_overlay_badge"])
+            if badge.is_visible != desired:
+                badge.set_visible(desired)
+        win = window_ref.get("win")
+        if win is not None:
+            win.config_reloaded_signal.emit(new_cfg)
 
-    def toggle_pause(icon, _item):
-        listener.toggle_pause()
-        icon.update_menu()
-
-    def toggle_badge(icon, _item):
-        badge.toggle_visible()
-        icon.update_menu()
+    listener = WakeWordListener(
+        CONFIG_PATH,
+        BASE_DIR,
+        on_wake=on_command,
+        on_status=on_status,
+        on_config_reload=on_config_reload,
+    )
 
     def _run_paused_worker(fn, label: str) -> None:
         def _worker():
@@ -267,70 +308,179 @@ def run_tray_app(console: bool = False) -> None:
             if not was_paused:
                 listener.pause()
             try:
-                _ok, msg = fn()
+                ok, msg = fn()
                 logger.info("%s: %s", label, msg)
+                win = window_ref.get("win")
+                if win is not None:
+                    win.toast_signal.emit(msg, not ok)
             finally:
                 if not was_paused:
                     listener.resume()
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def do_calibrate(_icon, _item):
-        _run_paused_worker(run_gui_calibration, "Start calibration")
-
-    def do_calibrate_stop(_icon, _item):
-        _run_paused_worker(run_gui_stop_calibration, "Stop calibration")
-
-    def do_test_trigger(_icon, _item):
+    def do_test_start() -> None:
         threading.Thread(target=on_command, args=("wake", "manual test"), daemon=True).start()
 
-    def open_config(_icon, _item):
-        ensure_config_exists()
-        os.startfile(str(CONFIG_PATH))
+    def do_test_stop() -> None:
+        threading.Thread(target=on_command, args=("stop_voice", "manual test"), daemon=True).start()
 
-    def open_log(_icon, _item):
-        if LOG_FILE.exists():
-            os.startfile(str(LOG_FILE))
+    def do_calibrate_start() -> None:
+        _run_paused_worker(run_gui_calibration, "Start calibration")
 
-    def quit_app(icon, _item):
+    def do_calibrate_stop() -> None:
+        _run_paused_worker(run_gui_stop_calibration, "Stop calibration")
+
+    def quit_app() -> None:
+        if shutting_down["flag"]:
+            return
+        shutting_down["flag"] = True
         logger.info("Shutting down Hey Gemini...")
+        ipc_server.close()
         listener.stop()
         badge.stop()
-        icon.stop()
+        tray = tray_ref.get("tray")
+        if tray is not None:
+            tray.hide()
+        qt_app.quit()
 
-    menu = pystray.Menu(
-        pystray.MenuItem(
-            lambda _item: "Status: Paused" if listener.is_paused else 'Status: Listening ("Hey Gemini")',
-            None,
-            enabled=False,
-        ),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem(
-            lambda _item: "Resume Listening" if listener.is_paused else "Pause Listening",
-            toggle_pause,
-        ),
-        pystray.MenuItem(
-            "Show Corner Badge",
-            toggle_badge,
-            checked=lambda _item: badge.is_visible,
-        ),
-        pystray.MenuItem("Calibrate Start Voice Button", do_calibrate),
-        pystray.MenuItem("Calibrate Stop Voice Button", do_calibrate_stop),
-        pystray.MenuItem("Test Trigger Now (Start Voice)", do_test_trigger),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Open Settings (config.json)", open_config),
-        pystray.MenuItem("Open Log File", open_log),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Quit", quit_app),
+    window = ControlPanelWindow(
+        base_dir=BASE_DIR,
+        config_path=CONFIG_PATH,
+        log_file=LOG_FILE,
+        load_config_fn=load_config,
+        listener=listener,
+        badge=badge,
+        on_test_start=do_test_start,
+        on_test_stop=do_test_stop,
+        on_calibrate_start=do_calibrate_start,
+        on_calibrate_stop=do_calibrate_stop,
+        on_quit=quit_app,
     )
+    window_ref["win"] = window
 
-    icon = pystray.Icon(
-        "HeyGemini",
-        make_icon("listening"),
-        'Hey Gemini — Listening ("Hey / Open / Stop / Sleep / Close Gemini")',
-        menu,
-    )
-    icon_ref["icon"] = icon
+    # Handle incoming single-instance IPC connections on Qt main thread
+    def _on_ipc_connection() -> None:
+        while ipc_server.hasPendingConnections():
+            client = ipc_server.nextPendingConnection()
+            if client is None:
+                continue
+            client.waitForReadyRead(200)
+            data = bytes(client.readAll()).decode("utf-8", errors="ignore").strip().upper()
+            client.disconnectFromServer()
+            client.deleteLater()
+            if data == "SHOW":
+                window.show_and_focus()
+
+    ipc_server.newConnection.connect(_on_ipc_connection)
+
+    # --- Native Qt System Tray Icon ---
+    tray = QSystemTrayIcon(make_qt_tray_icon("listening"), qt_app)
+    tray.setToolTip('Hey Gemini — Listening ("Hey / Open / Stop / Sleep / Close Gemini")')
+    tray_ref["tray"] = tray
+
+    menu = QMenu()
+
+    open_panel_act = QAction("Open Control Panel", menu)
+    bold_font = open_panel_act.font()
+    bold_font.setBold(True)
+    open_panel_act.setFont(bold_font)
+    open_panel_act.triggered.connect(window.show_and_focus)
+    menu.addAction(open_panel_act)
+
+    status_act = QAction('Status: Listening ("Hey Gemini")', menu)
+    status_act.setEnabled(False)
+    menu.addAction(status_act)
+    tray_actions["status"] = status_act
+
+    menu.addSeparator()
+
+    pause_act = QAction("Pause Listening", menu)
+    pause_act.triggered.connect(lambda: listener.toggle_pause())
+    menu.addAction(pause_act)
+    tray_actions["pause"] = pause_act
+
+    badge_act = QAction("Show Corner Badge", menu)
+    badge_act.setCheckable(True)
+    badge_act.setChecked(badge.is_visible)
+
+    def _tray_toggle_badge(checked: bool) -> None:
+        badge.set_visible(checked)
+        window._badge_toggle.set_checked_silent(checked)
+        try:
+            cfg = load_config()
+            cfg["show_overlay_badge"] = bool(checked)
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+    badge_act.triggered.connect(_tray_toggle_badge)
+    menu.addAction(badge_act)
+    tray_actions["badge"] = badge_act
+
+    menu.addSeparator()
+
+    test_start_act = QAction("Test Start Voice", menu)
+    test_start_act.triggered.connect(do_test_start)
+    menu.addAction(test_start_act)
+
+    test_stop_act = QAction("Test Stop Voice", menu)
+    test_stop_act.triggered.connect(do_test_stop)
+    menu.addAction(test_stop_act)
+
+    menu.addSeparator()
+
+    open_cfg_act = QAction("Open Settings (config.json)", menu)
+    open_cfg_act.triggered.connect(lambda: os.startfile(str(CONFIG_PATH)))
+    menu.addAction(open_cfg_act)
+
+    open_log_act = QAction("Open Log File", menu)
+    open_log_act.triggered.connect(lambda: os.startfile(str(LOG_FILE)) if LOG_FILE.exists() else None)
+    menu.addAction(open_log_act)
+
+    menu.addSeparator()
+
+    quit_act = QAction("Quit", menu)
+    quit_act.triggered.connect(quit_app)
+    menu.addAction(quit_act)
+
+    tray.setContextMenu(menu)
+
+    def _on_tray_activated(reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            window.show_and_focus()
+
+    tray.activated.connect(_on_tray_activated)
+
+    def _sync_tray_on_status(state: str) -> None:
+        tray.setIcon(make_qt_tray_icon(state))
+        tooltips = {
+            "listening": 'Hey Gemini — Listening ("Hey / Open / Stop / Sleep / Close Gemini")',
+            "triggered": "Hey Gemini — Running command...",
+            "paused": "Hey Gemini — Paused",
+            "error": "Hey Gemini — Waiting for microphone...",
+        }
+        tray.setToolTip(tooltips.get(state, "Hey Gemini"))
+        status_act.setText("Status: Paused" if state == "paused" else 'Status: Listening ("Hey Gemini")')
+        pause_act.setText("Resume Listening" if state == "paused" else "Pause Listening")
+
+    def _sync_tray_on_config(new_cfg: dict) -> None:
+        if "show_overlay_badge" in new_cfg:
+            badge_act.setChecked(bool(new_cfg["show_overlay_badge"]))
+
+    window.status_signal.connect(_sync_tray_on_status)
+    window.config_reloaded_signal.connect(_sync_tray_on_config)
+    tray.show()
+
+    # Allow Ctrl+C in --console mode to exit cleanly
+    signal.signal(signal.SIGINT, lambda *_: quit_app())
+    sig_timer = QTimer()
+    sig_timer.start(250)
+    sig_timer.timeout.connect(lambda: None)
 
     badge.start()
     listener.start()
@@ -340,20 +490,20 @@ def run_tray_app(console: bool = False) -> None:
 
     if console:
         print('Hey Gemini is active! Commands: "Hey Gemini", "Open Gemini", "Stop Gemini", "Sleep Gemini", "Close Gemini"')
-        print("Use the system tray icon to pause, toggle the corner badge, calibrate, or quit.")
+        print("Click the system tray icon or launch HeyGemini.vbs to open the Control Panel.")
 
-    try:
-        icon.run()
-    except KeyboardInterrupt:
-        listener.stop()
-        badge.stop()
+    if not start_in_background:
+        window.show_and_focus()
+
+    qt_app.exec()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Hey Gemini — Hands-free wake word for Antigravity Voice Mode")
+    parser.add_argument("--background", action="store_true", help="Start silently in the system tray without opening the Control Panel.")
     parser.add_argument("--console", action="store_true", help="Also print logs to the console.")
-    parser.add_argument("--calibrate", action="store_true", help="Calibrate the Start Voice mode button.")
-    parser.add_argument("--calibrate-stop", action="store_true", help="Calibrate the Stop Voice mode button.")
+    parser.add_argument("--calibrate", action="store_true", help="Calibrate the Start Voice mode button (OpenCV fallback).")
+    parser.add_argument("--calibrate-stop", action="store_true", help="Calibrate the Stop Voice mode button (OpenCV fallback).")
     parser.add_argument("--test-trigger", action="store_true", help="Immediately test starting Antigravity Voice Mode.")
     parser.add_argument("--keep-open", action="store_true", help="With --test-trigger, keep Antigravity focused.")
     parser.add_argument("--test-stop", action="store_true", help="Immediately test stopping Antigravity Voice Mode.")
@@ -397,7 +547,7 @@ def main() -> None:
         print(("\n[OK] " if ok else "\n[ERROR] ") + msg)
         sys.exit(0 if ok else 1)
 
-    run_tray_app(console=args.console)
+    run_desktop_app(console=args.console, start_in_background=args.background)
 
 
 if __name__ == "__main__":

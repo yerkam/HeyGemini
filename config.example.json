@@ -81,6 +81,13 @@
     "close germany",
     "clothes gemini"
   ],
+  "enabled_commands": {
+    "wake": true,
+    "open": true,
+    "stop_voice": true,
+    "sleep_voice": true,
+    "close_app": true
+  },
   "model_path": "models/vosk-model-small-en-us-0.15",
   "device_index": null,
   "sample_rate": 16000,
@@ -89,12 +96,21 @@
   "sound_volume": 0.3,
   "show_overlay_badge": true,
   "overlay_badge_size": 30,
+  "ui_theme": "dark",
   "log_max_mb": 5,
   "log_keep_mb": 1,
   "log_near_misses": true,
   "skip_if_voice_active": true,
   "antigravity_exe": "%LOCALAPPDATA%\\Programs\\antigravity\\Antigravity.exe",
   "trigger_mode": "auto",
+  "use_uia": true,
+  "start_button_names": [
+    "Start Voice mode"
+  ],
+  "stop_button_names": [
+    "End Voice mode",
+    "Stop Voice mode"
+  ],
   "template_path": "assets/voice_button.png",
   "stop_template_path": "assets/stop_voice_button.png",
   "template_threshold": 0.78,
