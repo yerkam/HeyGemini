@@ -71,8 +71,8 @@ DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 
 COMMAND_META: list[tuple[str, str, str, str, tuple[str, ...]]] = [
     ("wake", "wake_phrases", "Hey Gemini", "Start Voice Mode and return to your previous window", ("hey gemini",)),
-    ("open", "open_phrases", "Open Gemini", "Capture pre-switch screen, start Voice Mode, and keep Antigravity open", DEFAULT_OPEN_PHRASES),
-    ("screen", "screen_phrases", "Screen Gemini", "Capture cursor monitor at native PNG quality and start Voice Mode in background", DEFAULT_SCREEN_PHRASES),
+    ("open", "open_phrases", "Open Gemini", "Start Voice Mode and keep Antigravity open (optional pre-switch screenshot)", DEFAULT_OPEN_PHRASES),
+    ("screen", "screen_phrases", "Screen Gemini", "Capture native PNG screenshot and start Voice Mode in background (or refresh mid-call)", DEFAULT_SCREEN_PHRASES),
     ("stop_voice", "stop_phrases", "Stop Gemini", "End active Voice Mode and keep Antigravity visible", DEFAULT_STOP_PHRASES),
     ("sleep_voice", "sleep_phrases", "Sleep Gemini", "End Voice Mode (if active) and minimize Antigravity", DEFAULT_SLEEP_PHRASES),
     ("close_app", "close_phrases", "Close Gemini", "Gracefully close Antigravity when running", DEFAULT_CLOSE_PHRASES),
@@ -788,7 +788,7 @@ class ControlPanelWindow(QMainWindow):
         sys_lay.addWidget(
             self._make_toggle_row(
                 "Screen Vision",
-                "Allow Screen Gemini and Antigravity MCP to capture your cursor monitor as native PNG (keeps last 15)",
+                "Allow Screen Gemini and Antigravity MCP to capture screenshots (configure area, limit, and blocklist in Settings)",
                 self._screen_vision_toggle,
             )
         )
@@ -1327,6 +1327,7 @@ class ControlPanelWindow(QMainWindow):
         meta = {
             "listening": ("Listening for wake words", "Listening", palette["success"]),
             "triggered": ("Command triggered...", "Running...", palette["accent"]),
+            "captured": ("Screenshot captured", "Captured", palette["success"]),
             "paused": ("Listening paused", "Paused", palette["muted"]),
             "error": ("Waiting for microphone...", "Mic error", palette["danger"]),
         }
@@ -1570,6 +1571,27 @@ class ControlPanelWindow(QMainWindow):
             self._badge_toggle.set_checked_silent(desired)
         if "screen_vision_enabled" in new_cfg:
             self._screen_vision_toggle.set_checked_silent(bool(new_cfg["screen_vision_enabled"]))
+        if "open_gemini_capture_screen" in new_cfg:
+            self._open_capture_toggle.set_checked_silent(bool(new_cfg["open_gemini_capture_screen"]))
+        if "screen_vision_mode" in new_cfg:
+            mode_idx = self._capture_mode_combo.findData(str(new_cfg["screen_vision_mode"]).strip().lower())
+            if mode_idx >= 0:
+                self._capture_mode_combo.setCurrentIndex(mode_idx)
+        if "screen_vision_max_captures" in new_cfg:
+            try:
+                self._max_captures_spin.setValue(max(1, min(100, int(new_cfg["screen_vision_max_captures"]))))
+            except Exception:
+                pass
+            if self._stack.currentIndex() == 3:
+                self._refresh_captures(force=True)
+        if "screen_vision_blocked_titles" in new_cfg and isinstance(new_cfg["screen_vision_blocked_titles"], list):
+            self._blocked_titles_edit.setPlainText(
+                "\n".join(str(x).strip() for x in new_cfg["screen_vision_blocked_titles"] if str(x).strip())
+            )
+        if "screen_vision_blocked_apps" in new_cfg and isinstance(new_cfg["screen_vision_blocked_apps"], list):
+            self._blocked_apps_edit.setPlainText(
+                "\n".join(str(x).strip() for x in new_cfg["screen_vision_blocked_apps"] if str(x).strip())
+            )
         if "enabled_commands" in new_cfg and isinstance(new_cfg["enabled_commands"], dict):
             for action_key, _, _, _, _ in COMMAND_META:
                 if action_key in new_cfg["enabled_commands"] and action_key in self._cmd_toggles:
@@ -1742,7 +1764,9 @@ class ControlPanelWindow(QMainWindow):
             self._capture_preview_lbl.setText(
                 'No screenshots captured yet.\nSay "Screen Gemini" or "Open Gemini" to capture your screen.'
             )
-            self._capture_meta_lbl.setText("Captures are stored locally in captures/ (auto-pruned after 15).")
+            self._capture_meta_lbl.setText(
+                f"Captures are stored locally in captures/ (auto-pruned after {max_cap})."
+            )
             self._set_capture_actions_enabled(False)
 
     def _render_selected_capture_pixmap(self) -> None:

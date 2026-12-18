@@ -1,4 +1,4 @@
-"""Install, update, and verify HeyGemini's Antigravity MCP server and global skills."""
+"""Install, update, and verify HeyGemini's Antigravity MCP server, PreInvocation hook, global rule, and skills."""
 
 import json
 import shutil
@@ -130,7 +130,7 @@ def _install_skill(base_dir: Path, skill_name: str) -> Path:
 
 
 def install_screen_vision(base_dir: Path, also_install_ignore_skill: bool = True) -> tuple[bool, str]:
-    """Register the heygemini_screen MCP server and install the global heygemini-screen skill."""
+    """Register the heygemini_screen MCP server, PreInvocation hook, global rule, and skills."""
     try:
         script_path = (base_dir / "heygemini" / "screen" / "mcp_server.py").resolve()
         if not script_path.exists():
@@ -179,7 +179,7 @@ def install_screen_vision(base_dir: Path, also_install_ignore_skill: bool = True
 
 
 def uninstall_screen_vision() -> tuple[bool, str]:
-    """Remove the heygemini_screen MCP entry and global heygemini-screen skill."""
+    """Remove the heygemini_screen MCP entry, PreInvocation hook, global rule, and screen skill."""
     try:
         mcp_path = get_mcp_config_path()
         removed_mcp = False
@@ -219,8 +219,10 @@ def uninstall_screen_vision() -> tuple[bool, str]:
 
 
 def get_screen_vision_status(base_dir: Path) -> dict:
-    """Inspect whether heygemini_screen MCP and global skill are installed for this repo."""
+    """Inspect whether heygemini_screen MCP, PreInvocation hook, global rule, and skill are installed."""
     mcp_path = get_mcp_config_path()
+    hooks_path = get_hooks_config_path()
+    rule_path = get_global_rule_path()
     skill_path = get_global_skills_dir() / SCREEN_SKILL_NAME / "SKILL.md"
     expected_script = str((base_dir / "heygemini" / "screen" / "mcp_server.py").resolve())
 
@@ -238,10 +240,26 @@ def get_screen_vision_status(base_dir: Path) -> dict:
         except Exception:
             pass
 
+    hook_installed = False
+    if hooks_path.exists():
+        try:
+            hook_installed = HOOK_NAME in _read_hooks_config(hooks_path)
+        except Exception:
+            pass
+
+    rule_installed = False
+    if rule_path.exists():
+        try:
+            rule_installed = RULE_START_MARKER in rule_path.read_text(encoding="utf-8")
+        except Exception:
+            pass
+
     return {
         "mcp_config_path": str(mcp_path),
         "mcp_installed": mcp_installed,
         "mcp_matches_repo": mcp_matches_repo,
+        "hook_installed": hook_installed,
+        "rule_installed": rule_installed,
         "skill_installed": skill_path.exists(),
         "skill_path": str(skill_path),
     }

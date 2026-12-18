@@ -296,7 +296,7 @@ def run_desktop_app(console: bool = False, start_in_background: bool = False) ->
                     capture_prefix="screen_cmd",
                     capture_source="screen_gemini",
                 )
-            badge.set_state("captured" if ok else "error")
+            on_status("captured" if ok else "error")
         elif action == "stop_voice":
             ok, msg = stop_antigravity_voice(cfg, BASE_DIR, keep_open=True, voice_active=True)
         elif action == "sleep_voice":
@@ -511,6 +511,7 @@ def run_desktop_app(console: bool = False, start_in_background: bool = False) ->
         tooltips = {
             "listening": 'Hey Gemini: Listening ("Hey / Open / Screen / Stop / Sleep / Close Gemini")',
             "triggered": "Hey Gemini: Running command...",
+            "captured": "Hey Gemini: Screenshot captured",
             "paused": "Hey Gemini: Paused",
             "error": "Hey Gemini: Waiting for microphone...",
         }
@@ -551,7 +552,7 @@ def run_desktop_app(console: bool = False, start_in_background: bool = False) ->
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Hey Gemini — Hands-free wake word for Antigravity Voice Mode")
+    parser = argparse.ArgumentParser(description="Hey Gemini: Hands-free voice controller and Screen Vision for Antigravity")
     parser.add_argument("--background", action="store_true", help="Start silently in the system tray without opening the Control Panel.")
     parser.add_argument("--console", action="store_true", help="Also print logs to the console.")
     parser.add_argument("--calibrate", action="store_true", help="Calibrate the Start Voice mode button (OpenCV fallback).")
@@ -559,16 +560,20 @@ def main() -> None:
     parser.add_argument("--test-trigger", action="store_true", help="Immediately test starting Antigravity Voice Mode.")
     parser.add_argument("--keep-open", action="store_true", help="With --test-trigger, keep Antigravity focused.")
     parser.add_argument("--test-stop", action="store_true", help="Immediately test stopping Antigravity Voice Mode.")
-    parser.add_argument("--test-screen-capture", action="store_true", help="Test capturing the active monitor for Screen Vision.")
+    parser.add_argument(
+        "--test-screen-capture",
+        action="store_true",
+        help="Test capturing a screenshot using configured Screen Vision settings.",
+    )
     parser.add_argument(
         "--install-screen-vision",
         action="store_true",
-        help="Register the heygemini_screen MCP server and global heygemini-screen skill in Antigravity.",
+        help="Register the heygemini_screen MCP server, PreInvocation hook, global rule, and skills in Antigravity.",
     )
     parser.add_argument(
         "--uninstall-screen-vision",
         action="store_true",
-        help="Remove the heygemini_screen MCP server and global heygemini-screen skill from Antigravity.",
+        help="Remove the heygemini_screen MCP server, PreInvocation hook, global rule, and screen skill from Antigravity.",
     )
     parser.add_argument("--list-mics", action="store_true", help="List available input microphone devices.")
     args = parser.parse_args()
