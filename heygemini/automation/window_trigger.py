@@ -11,11 +11,12 @@ import numpy as np
 import pyautogui
 from PIL import ImageGrab
 
-from uia_finder import (
+from heygemini.automation.uia_finder import (
     DEFAULT_START_BUTTON_NAMES,
     DEFAULT_STOP_BUTTON_NAMES,
     find_button_by_uia,
 )
+from heygemini.screen.capture import capture_wake_snapshot
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -386,9 +387,20 @@ def _wait_for_button(
 
 
 def trigger_antigravity_voice(
-    config: dict, base_dir: Path, keep_open: bool = False
+    config: dict,
+    base_dir: Path,
+    keep_open: bool = False,
+    capture_screen_first: bool = False,
+    capture_prefix: str = "wake",
+    capture_source: str = "open_gemini",
 ) -> tuple[bool, str]:
-    """Briefly focus Antigravity, start Voice Mode, and return to previous window unless keep_open is True."""
+    """Briefly focus Antigravity, start Voice Mode, and return to previous window unless keep_open is True.
+
+    When capture_screen_first is True (used by 'Open Gemini' and 'Screen Gemini'), captures the screen
+    BEFORE switching focus to Antigravity. 'Hey Gemini' leaves capture_screen_first=False.
+    """
+    if capture_screen_first:
+        capture_wake_snapshot(base_dir, config, prefix=capture_prefix, source=capture_source)
     prev_hwnd = None if keep_open else find_previous_app_window()
     prev_title = _get_window_title(prev_hwnd) if prev_hwnd else ""
     existing_hwnd = find_antigravity_hwnd()
@@ -579,8 +591,14 @@ def is_antigravity_foreground() -> bool:
     return _get_window_process_name(root) == "antigravity.exe" and not bool(user32.IsIconic(root))
 
 
-def show_antigravity_window(config: dict) -> tuple[bool, str]:
+def show_antigravity_window(
+    config: dict,
+    base_dir: Path | None = None,
+    capture_screen_first: bool = False,
+) -> tuple[bool, str]:
     """Bring Antigravity to the foreground without toggling Voice Mode."""
+    if capture_screen_first and base_dir is not None:
+        capture_wake_snapshot(base_dir, config, prefix="wake", source="open_gemini")
     hwnd, _ = ensure_antigravity_focused(config)
     if hwnd is None:
         return False, "Antigravity window not found."

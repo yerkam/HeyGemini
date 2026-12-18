@@ -208,6 +208,7 @@ def _render_gemini_badge(size: int, state: str, pulse: float = 0.0) -> Image.Ima
     palettes = {
         "listening": ((66, 133, 244), (155, 114, 203), (96, 165, 250), 0.92),
         "triggered": ((56, 189, 248), (192, 132, 252), (96, 165, 250), 1.00),
+        "captured": ((52, 211, 153), (16, 185, 129), (52, 211, 153), 1.00),
         "paused": ((148, 163, 184), (100, 116, 139), (100, 116, 139), 0.55),
         "error": ((248, 113, 113), (220, 38, 38), (239, 68, 68), 0.90),
     }
@@ -435,6 +436,7 @@ class GeminiOverlayBadge:
             msg = wt.MSG()
             last_topmost_refresh = time.monotonic()
             pulse_until = 0.0
+            pulse_state = "triggered"
 
             while not self._stop_event.is_set():
                 while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
@@ -457,7 +459,11 @@ class GeminiOverlayBadge:
                         self._state = str(val)
                         dirty = True
                         if self._state == "triggered":
+                            pulse_state = "triggered"
                             pulse_until = time.monotonic() + 1.4
+                        elif self._state == "captured":
+                            pulse_state = "captured"
+                            pulse_until = time.monotonic() + 2.0
                     elif cmd == "visible":
                         self._visible = bool(val)
                         user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE if self._visible else SW_HIDE)
@@ -471,7 +477,7 @@ class GeminiOverlayBadge:
                 if self._visible and now < pulse_until:
                     phase = (pulse_until - now) * 6.0
                     pulse = 0.5 + 0.5 * math.sin(phase)
-                    self._apply_bitmap(hwnd, self._get_state_bytes("triggered", pulse=pulse))
+                    self._apply_bitmap(hwnd, self._get_state_bytes(pulse_state, pulse=pulse))
                 elif dirty and self._visible:
                     self._apply_bitmap(hwnd, self._get_state_bytes(self._state))
                 elif self._visible and (now - last_topmost_refresh) >= 2.0:

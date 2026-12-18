@@ -6,6 +6,7 @@ __pycache__/
 
 # Local runtime artifacts & personal settings
 logs/
+captures/
 config.json
 assets/voice_button.png
 assets/stop_voice_button.png

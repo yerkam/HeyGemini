@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from overlay_badge import _render_gemini_badge
+from heygemini.ui.overlay_badge import _render_gemini_badge
 
 CSIDL_DESKTOPDIRECTORY = 0x0010
 CSIDL_STARTUP = 0x0007

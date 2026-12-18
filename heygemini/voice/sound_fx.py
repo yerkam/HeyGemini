@@ -15,6 +15,7 @@ SOUNDS_SUBDIR = Path("assets") / "sounds"
 ACTION_TO_SOUND: dict[str, str] = {
     "wake": "activate",
     "open": "activate",
+    "screen": "screen",
     "stop_voice": "deactivate",
     "sleep_voice": "deactivate",
     "close_app": "close",
@@ -92,6 +93,38 @@ def _build_soft_thud(duration_s: float = 0.19, sample_rate: int = SAMPLE_RATE) -
     return (sig / peak) * 0.90
 
 
+def _build_shutter_chime(sample_rate: int = SAMPLE_RATE) -> np.ndarray:
+    """Synthesize a distinct, crisp camera-shutter double click + bright two-note confirm chime (~260 ms)."""
+    click_dur = 0.028
+    n_click = int(round(click_dur * sample_rate))
+    t_click = np.arange(n_click, dtype=np.float64) / sample_rate
+    tap1 = (
+        0.85 * np.sin(2.0 * np.pi * 1500.0 * t_click) * np.exp(-t_click * 130.0)
+        + 0.55 * np.sin(2.0 * np.pi * 2700.0 * t_click) * np.exp(-t_click * 180.0)
+    ) * _raised_cosine_fade(n_click, fade_in=int(0.0015 * sample_rate), fade_out=int(0.008 * sample_rate))
+
+    tap2 = (
+        0.85 * np.sin(2.0 * np.pi * 1950.0 * t_click) * np.exp(-t_click * 135.0)
+        + 0.50 * np.sin(2.0 * np.pi * 3200.0 * t_click) * np.exp(-t_click * 185.0)
+    ) * _raised_cosine_fade(n_click, fade_in=int(0.0015 * sample_rate), fade_out=int(0.008 * sample_rate))
+
+    c1 = _synth_glass_note(880.0, 0.13, sample_rate=sample_rate)   # A5
+    c2 = _synth_glass_note(1174.66, 0.16, sample_rate=sample_rate) # D6
+
+    off2 = int(round(0.042 * sample_rate))
+    off_c1 = int(round(0.082 * sample_rate))
+    off_c2 = int(round(0.145 * sample_rate))
+    total = max(off_c2 + len(c2), off_c1 + len(c1))
+    mix = np.zeros(total, dtype=np.float64)
+    mix[: len(tap1)] += tap1 * 0.85
+    mix[off2 : off2 + len(tap2)] += tap2 * 0.90
+    mix[off_c1 : off_c1 + len(c1)] += c1 * 0.95
+    mix[off_c2 : off_c2 + len(c2)] += c2 * 1.00
+    mix *= _raised_cosine_fade(total, fade_in=int(0.002 * sample_rate), fade_out=int(0.025 * sample_rate))
+    peak = float(np.max(np.abs(mix))) or 1.0
+    return (mix / peak) * 0.96
+
+
 def _encode_wav_bytes(samples: np.ndarray, sample_rate: int = SAMPLE_RATE) -> bytes:
     clipped = np.clip(samples, -1.0, 1.0)
     pcm16 = (clipped * 32767.0).astype(np.int16)
@@ -117,6 +150,8 @@ def ensure_sound_assets(base_dir: Path, force: bool = False) -> dict[str, Path]:
         "activate": lambda: _build_two_note_chime(523.25, 783.99, note_dur_s=0.16, gap_s=0.095),
         # Descending calm major third: E5 (659 Hz) -> C5 (523 Hz), ~275 ms
         "deactivate": lambda: _build_two_note_chime(659.25, 523.25, note_dur_s=0.16, gap_s=0.095),
+        # Soft camera-shutter tap + bright A5 confirm tone (~165 ms) for Screen Gemini
+        "screen": lambda: _build_shutter_chime(),
         # Single soft low pop/thud (~190 ms)
         "close": lambda: _build_soft_thud(duration_s=0.19),
     }
@@ -215,7 +250,7 @@ def play_sound_cue(
     global _DEFAULT_PLAYER
     if not enabled:
         return
-    resolved_dir = base_dir or Path(__file__).resolve().parent
+    resolved_dir = base_dir or Path(__file__).resolve().parents[2]
     with _DEFAULT_LOCK:
         if _DEFAULT_PLAYER is None or _DEFAULT_PLAYER.base_dir != resolved_dir:
             _DEFAULT_PLAYER = SoundPlayer(resolved_dir)

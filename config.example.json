@@ -35,6 +35,21 @@
     "open jimmy",
     "open germany"
   ],
+  "screen_phrases": [
+    "screen gemini",
+    "scream gemini",
+    "screen gem in i",
+    "screen gem and i",
+    "screen gem in eye",
+    "screen gem an eye",
+    "screen gemma nigh",
+    "screen gemma nine",
+    "screen gemma",
+    "screen jim in i",
+    "screen jim and i",
+    "screen jimmy",
+    "screen germany"
+  ],
   "stop_phrases": [
     "stop gemini",
     "stop gem in i",
@@ -84,6 +99,7 @@
   "enabled_commands": {
     "wake": true,
     "open": true,
+    "screen": true,
     "stop_voice": true,
     "sleep_voice": true,
     "close_app": true
@@ -121,6 +137,15 @@
   "restore_mouse_position": true,
   "return_to_previous_window": true,
   "minimize_when_returning": true,
+  "screen_vision_enabled": true,
+  "open_gemini_capture_screen": true,
+  "screen_vision_mode": "cursor_monitor",
+  "screen_vision_max_width": null,
+  "screen_vision_format": "png",
+  "screen_vision_jpeg_quality": 95,
+  "screen_vision_max_captures": 15,
+  "screen_vision_blocked_apps": [],
+  "screen_vision_blocked_titles": [],
   "shortcut": [
     "ctrl",
     "m"

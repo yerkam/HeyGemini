@@ -12,9 +12,9 @@ from typing import Callable
 import sounddevice as sd
 import vosk
 
-from audio_guard import is_antigravity_voice_active
-from sound_fx import SoundPlayer, play_sound_cue
-from window_trigger import get_antigravity_state, is_antigravity_foreground
+from heygemini.automation.window_trigger import get_antigravity_state, is_antigravity_foreground
+from heygemini.voice.audio_guard import is_antigravity_voice_active
+from heygemini.voice.sound_fx import SoundPlayer, play_sound_cue
 
 vosk.SetLogLevel(-1)
 
@@ -26,12 +26,14 @@ _WAKE_PREFIXES = {
     "ok", "okay", "the", "they", "say", "way", "pay", "may",
 }
 _OPEN_PREFIXES = {"open", "opened", "opening", "upon"}
+_SCREEN_PREFIXES = {"screen", "screens", "scream", "screening", "screaming"}
 _STOP_PREFIXES = {"stop", "stopped", "stopping", "top"}
 _SLEEP_PREFIXES = {"sleep", "sleeping", "slept", "slip", "asleep"}
 _CLOSE_PREFIXES = {"close", "closed", "closing", "clothes", "clause"}
 
 _WAKE_FUZZY_TARGETS = ("hey gemini", "hey gem in i", "hey jim and i")
 _OPEN_FUZZY_TARGETS = ("open gemini", "open gem in i", "open jim and i")
+_SCREEN_FUZZY_TARGETS = ("screen gemini", "screen gem in i", "screen jim and i")
 _STOP_FUZZY_TARGETS = ("stop gemini", "stop gem in i", "stop jim and i")
 _SLEEP_FUZZY_TARGETS = ("sleep gemini", "sleep gem in i", "sleep jim and i")
 _CLOSE_FUZZY_TARGETS = ("close gemini", "close gem in i", "close jim and i")
@@ -49,6 +51,22 @@ DEFAULT_OPEN_PHRASES = (
     "open jim and i",
     "open jimmy",
     "open germany",
+)
+
+DEFAULT_SCREEN_PHRASES = (
+    "screen gemini",
+    "scream gemini",
+    "screen gem in i",
+    "screen gem and i",
+    "screen gem in eye",
+    "screen gem an eye",
+    "screen gemma nigh",
+    "screen gemma nine",
+    "screen gemma",
+    "screen jim in i",
+    "screen jim and i",
+    "screen jimmy",
+    "screen germany",
 )
 
 DEFAULT_STOP_PHRASES = (
@@ -151,6 +169,10 @@ def _matches_open_phrase(text: str, phrases: list[str]) -> str | None:
     return _matches_phrase_group(text, phrases, _OPEN_PREFIXES, _OPEN_FUZZY_TARGETS)
 
 
+def _matches_screen_phrase(text: str, phrases: list[str]) -> str | None:
+    return _matches_phrase_group(text, phrases, _SCREEN_PREFIXES, _SCREEN_FUZZY_TARGETS)
+
+
 def _matches_stop_phrase(text: str, phrases: list[str]) -> str | None:
     return _matches_phrase_group(text, phrases, _STOP_PREFIXES, _STOP_FUZZY_TARGETS)
 
@@ -166,6 +188,7 @@ def _matches_close_phrase(text: str, phrases: list[str]) -> str | None:
 DEFAULT_ENABLED_COMMANDS: dict[str, bool] = {
     "wake": True,
     "open": True,
+    "screen": True,
     "stop_voice": True,
     "sleep_voice": True,
     "close_app": True,
@@ -179,11 +202,12 @@ def detect_command(
     stop_phrases: list[str],
     close_phrases: list[str],
     sleep_phrases: list[str] | None = None,
+    screen_phrases: list[str] | None = None,
     enabled_commands: dict[str, bool] | None = None,
 ) -> tuple[str, str] | None:
     """Return (action, matched_phrase) or None.
 
-    Actions: 'close_app', 'sleep_voice', 'stop_voice', 'open', 'wake'.
+    Actions: 'close_app', 'sleep_voice', 'stop_voice', 'screen', 'open', 'wake'.
     """
     enabled = enabled_commands or DEFAULT_ENABLED_COMMANDS
     if enabled.get("close_app", True):
@@ -198,6 +222,10 @@ def detect_command(
         matched = _matches_stop_phrase(text, stop_phrases)
         if matched:
             return ("stop_voice", matched)
+    if screen_phrases and enabled.get("screen", True):
+        matched = _matches_screen_phrase(text, screen_phrases)
+        if matched:
+            return ("screen", matched)
     if enabled.get("open", True):
         matched = _matches_open_phrase(text, open_phrases)
         if matched:
@@ -216,8 +244,9 @@ def is_action_allowed(
     app_running: bool = True,
     has_open_window: bool = True,
     is_foreground: bool = False,
+    screen_vision_enabled: bool = True,
 ) -> tuple[bool, str]:
-    """Enforce Voice Mode and app-state guards for all 5 voice commands."""
+    """Enforce Voice Mode, Screen Vision, and app-state guards for all 6 voice commands."""
     if action == "wake":
         if skip_if_voice_active and voice_active:
             return False, "Antigravity Voice Mode is already active"
@@ -225,6 +254,10 @@ def is_action_allowed(
     if action == "open":
         if skip_if_voice_active and voice_active and is_foreground:
             return False, "Antigravity is already open and focused with Voice Mode active"
+        return True, ""
+    if action == "screen":
+        if not screen_vision_enabled:
+            return False, "Screen Vision is currently disabled"
         return True, ""
     if action == "stop_voice":
         if not voice_active:
@@ -333,6 +366,7 @@ class WakeWordListener:
             "device_index": config.get("device_index", None),
             "wake_phrases": list(config.get("wake_phrases", ["hey gemini"])),
             "open_phrases": list(config.get("open_phrases", DEFAULT_OPEN_PHRASES)),
+            "screen_phrases": list(config.get("screen_phrases", DEFAULT_SCREEN_PHRASES)),
             "stop_phrases": list(config.get("stop_phrases", DEFAULT_STOP_PHRASES)),
             "sleep_phrases": list(config.get("sleep_phrases", DEFAULT_SLEEP_PHRASES)),
             "close_phrases": list(config.get("close_phrases", DEFAULT_CLOSE_PHRASES)),
@@ -341,6 +375,7 @@ class WakeWordListener:
             "sounds_enabled": bool(config.get("sounds_enabled", config.get("play_sound", True))),
             "sound_volume": float(config.get("sound_volume", 0.3)),
             "skip_if_voice_active": bool(config.get("skip_if_voice_active", True)),
+            "screen_vision_enabled": bool(config.get("screen_vision_enabled", True)),
             "log_near_misses": bool(config.get("log_near_misses", True)),
         }
 
@@ -459,6 +494,7 @@ class WakeWordListener:
                             text,
                             wake_phrases=settings["wake_phrases"],
                             open_phrases=settings["open_phrases"],
+                            screen_phrases=settings["screen_phrases"],
                             stop_phrases=settings["stop_phrases"],
                             sleep_phrases=settings["sleep_phrases"],
                             close_phrases=settings["close_phrases"],
@@ -469,7 +505,10 @@ class WakeWordListener:
                             low = text.lower()
                             if any(
                                 tok in low
-                                for tok in ("gem", "jim", "hey", "open", "stop", "sleep", "slip", "close", "germ")
+                                for tok in (
+                                    "gem", "jim", "hey", "open", "screen", "scream",
+                                    "stop", "sleep", "slip", "close", "germ",
+                                )
                             ):
                                 logger.info("Near-miss phrase heard: '%s'", text)
 
@@ -499,6 +538,7 @@ class WakeWordListener:
                                     app_running=app_running,
                                     has_open_window=has_open_window,
                                     is_foreground=is_fg,
+                                    screen_vision_enabled=settings["screen_vision_enabled"],
                                 )
                                 if not allowed:
                                     logger.info(
